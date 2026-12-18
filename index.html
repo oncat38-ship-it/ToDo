@@ -49,7 +49,7 @@
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
     import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, updatePassword } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
-    import { getFirestore, doc, setDoc, getDoc, onSnapshot, collection, addDoc, runTransaction } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+    import { getFirestore, doc, setDoc, getDoc, getDocFromServer, onSnapshot, collection, addDoc, runTransaction } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
     const firebaseConfig = {
       apiKey: "AIzaSyAoNZm6KwPQuWbC0W65sOh4soLMx1UoUrQ",
@@ -65,7 +65,7 @@
     const auth = getAuth(app);
     const db = getFirestore(app);
 
-    window.firebaseApp = { auth, db, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, doc, setDoc, getDoc, onSnapshot, collection, addDoc, updatePassword, runTransaction };
+    window.firebaseApp = { auth, db, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, doc, setDoc, getDoc, getDocFromServer, onSnapshot, collection, addDoc, updatePassword, runTransaction };
   </script>
 
   <script type="text/babel">
@@ -141,6 +141,12 @@
       const [dataStatus, setDataStatus] = useState('idle'); // idle / loading / ready / error
       const [dataLoadError, setDataLoadError] = useState('');
       const dataReadyUidRef = useRef(null);
+      const dataRevisionRef = useRef(0);
+      const saveQueueRef = useRef(Promise.resolve());
+      const saveConflictRef = useRef(false);
+      const [saveErrorMessage, setSaveErrorMessage] = useState('');
+      const [backupMessage, setBackupMessage] = useState('');
+      const [backupBusy, setBackupBusy] = useState(false);
       const [customIdInput, setCustomIdInput] = useState('');
       const [passwordInput, setPasswordInput] = useState('');
       const [authError, setAuthError] = useState('');
@@ -260,6 +266,9 @@
               dataUnsubscribe = null;
             }
             dataReadyUidRef.current = null;
+            dataRevisionRef.current = 0;
+            saveConflictRef.current = false;
+            setSaveErrorMessage('');
             setIsLoggedIn(false);
             setDataLoadError('');
 
@@ -296,9 +305,17 @@
             // サーバー上のドキュメントをトランザクションで確認。
             // 本当に存在しない場合だけ初期データを作成し、キャッシュ由来の
             // 一時的な「存在しない」判定では既存データを初期化しない。
+            const createdAt = Date.parse(user.metadata?.creationTime || '');
+            const signedInAt = Date.parse(user.metadata?.lastSignInTime || '');
+            const isNewlyCreatedAccount = Number.isFinite(createdAt) && Number.isFinite(signedInAt) && Math.abs(signedInAt - createdAt) < 60000;
             runTransaction(db, async (transaction) => {
               const serverDoc = await transaction.get(docRef);
-              if (!serverDoc.exists()) transaction.set(docRef, defaultData);
+              if (!serverDoc.exists()) {
+                // 新規登録直後のアカウントだけ初期データを作成する。
+                // 既存アカウントの保存データが消えていた場合、空データで再初期化して隠さない。
+                if (!isNewlyCreatedAccount) throw new Error('このアカウントの保存データが見つかりません。データ保護のため初期化していません。バックアップまたは管理者による確認が必要です。');
+                transaction.set(docRef, defaultData);
+              }
             }).then(() => {
               if (cancelled || auth.currentUser?.uid !== user.uid) return;
 
@@ -314,6 +331,7 @@
                 }
 
                 const data = docSnap.data();
+                dataRevisionRef.current = Number.isInteger(data._revision) && data._revision >= 0 ? data._revision : 0;
                 if (data.lists) setLists(data.lists);
                 if (data.selectedListId) setSelectedListId(data.selectedListId);
                 if (data.todos) setTodos(data.todos);
@@ -594,19 +612,126 @@
           .catch(() => setWeather({ text: '晴れ時々くもり', icon: '🌤️' }));
       }, [locationCode, isLoggedIn]);
 
-      const saveUserDataToFirebase = async (overrides = {}) => {
+      const saveUserDataToFirebase = (overrides = {}) => {
         // 読み込み完了前・別アカウント切替中の保存を拒否する。
-        if (!currentUser || dataReadyUidRef.current !== currentUser.uid) return;
+        if (!currentUser || dataReadyUidRef.current !== currentUser.uid || dataStatus !== 'ready') return Promise.resolve(false);
         const payload = { ...overrides };
-        // 変更対象だけを書き込む。別端末の古いstateで他の項目まで
-        // まとめて上書きしてしまう事故を防ぐ。
-        if (Object.keys(payload).length === 0) return;
-        const { db, doc, setDoc } = window.firebaseApp;
-        const docRef = doc(db, "users", currentUser.uid);
+        if (Object.keys(payload).length === 0) return Promise.resolve(true);
+        const saveUid = currentUser.uid;
+        const { db, doc, runTransaction } = window.firebaseApp;
+        const docRef = doc(db, "users", saveUid);
+
+        // 保存を直列化し、Firestore上のrevisionが端末の最終確認値と一致する場合だけ更新する。
+        // 別端末が先に更新していた場合は古い配列で上書きせず、保存を止めて利用者に知らせる。
+        const performSave = async () => {
+          if (!currentUser || currentUser.uid !== saveUid || dataReadyUidRef.current !== saveUid || dataStatus !== 'ready') return false;
+          if (saveConflictRef.current) return false;
+          const expectedRevision = dataRevisionRef.current;
+          try {
+            await runTransaction(db, async (transaction) => {
+              const latest = await transaction.get(docRef);
+              if (!latest.exists()) throw new Error('保存先データが見つかりません。安全のため保存を停止しました。');
+              const actualRevision = Number.isInteger(latest.data()._revision) && latest.data()._revision >= 0 ? latest.data()._revision : 0;
+              if (actualRevision !== expectedRevision) {
+                const conflict = new Error('別の端末で先にデータが更新されました。画面を再読み込みして最新データを確認してから、もう一度操作してください。');
+                conflict.code = 'stale-data';
+                throw conflict;
+              }
+              transaction.set(docRef, { ...payload, _revision: actualRevision + 1 }, { merge: true });
+            });
+            dataRevisionRef.current = expectedRevision + 1;
+            setSaveErrorMessage('');
+            return true;
+          } catch (error) {
+            console.error('Firestoreへの保存に失敗しました。', error);
+            if (error?.code === 'stale-data' || String(error?.message || '').includes('別の端末')) saveConflictRef.current = true;
+            setSaveErrorMessage(error?.message || '保存に失敗しました。通信状態を確認してください。');
+            return false;
+          }
+        };
+
+        const queuedSave = saveQueueRef.current.then(performSave, performSave);
+        saveQueueRef.current = queuedSave.then(() => undefined, () => undefined);
+        return queuedSave;
+      };
+
+      const createDataBackup = async () => {
+        if (!currentUser || dataReadyUidRef.current !== currentUser.uid || dataStatus !== 'ready') {
+          setBackupMessage('データの読み込みが完了してからバックアップしてください。');
+          return;
+        }
+        setBackupBusy(true);
+        setBackupMessage('サーバー上の最新データを確認しています...');
         try {
-          await setDoc(docRef, payload, { merge: true });
+          const { db, doc, getDocFromServer } = window.firebaseApp;
+          const snapshot = await getDocFromServer(doc(db, 'users', currentUser.uid));
+          if (!snapshot.exists()) throw new Error('サーバー上に保存データが見つかりません。');
+          const backup = {
+            format: 'todo-calendar-backup',
+            version: 1,
+            projectId: 'g-account-6f48b',
+            uid: currentUser.uid,
+            exportedAt: new Date().toISOString(),
+            data: snapshot.data()
+          };
+          const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+          link.href = url;
+          link.download = `todo-calendar-backup-${stamp}.json`;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1500);
+          setBackupMessage('バックアップを作成しました。端末の「ファイル」などに保管してください。');
         } catch (error) {
-          console.error('Firestoreへの保存に失敗しました。', error);
+          setBackupMessage(`バックアップに失敗しました：${error?.message || '通信状態を確認してください。'}`);
+        } finally {
+          setBackupBusy(false);
+        }
+      };
+
+      const restoreDataBackup = async (event) => {
+        const file = event.target.files?.[0];
+        if (!file) return;
+        setBackupBusy(true);
+        setBackupMessage('バックアップファイルを確認しています...');
+        try {
+          const backup = JSON.parse(await file.text());
+          if (backup?.format !== 'todo-calendar-backup' || backup?.version !== 1 || backup?.projectId !== 'g-account-6f48b') {
+            throw new Error('このアプリの有効なバックアップファイルではありません。');
+          }
+          if (!currentUser || backup.uid !== currentUser.uid || dataReadyUidRef.current !== currentUser.uid || dataStatus !== 'ready') {
+            throw new Error('バックアップを作成したアカウントと現在のログインアカウントが一致しません。');
+          }
+          const d = backup.data;
+          if (!d || !Array.isArray(d.lists) || !Array.isArray(d.todos) || !Array.isArray(d.events) || !Array.isArray(d.shoppings) || !Array.isArray(d.memos) || !d.workHours || typeof d.workHours !== 'object') {
+            throw new Error('バックアップのデータ形式が不完全です。復元は行いませんでした。');
+          }
+          const exportedAt = backup.exportedAt ? new Date(backup.exportedAt).toLocaleString('ja-JP') : '日時不明';
+          if (!window.confirm(`バックアップ日時：${exportedAt}\n\n現在のデータをこのバックアップの内容に置き換えます。\n復元後に元へ戻すには、現在のデータのバックアップが必要です。\n\n続けますか？`)) {
+            setBackupMessage('復元をキャンセルしました。');
+            return;
+          }
+          const restoreUid = currentUser.uid;
+          const { db, doc, runTransaction } = window.firebaseApp;
+          const docRef = doc(db, 'users', restoreUid);
+          const expectedRevision = dataRevisionRef.current;
+          await runTransaction(db, async (transaction) => {
+            const latest = await transaction.get(docRef);
+            if (!latest.exists()) throw new Error('現在の保存データが見つかりません。');
+            const actualRevision = Number.isInteger(latest.data()._revision) && latest.data()._revision >= 0 ? latest.data()._revision : 0;
+            if (actualRevision !== expectedRevision) throw new Error('別の端末でデータが更新されています。画面を再読み込みしてから復元してください。');
+            transaction.set(docRef, { ...d, _revision: actualRevision + 1 });
+          });
+          dataRevisionRef.current = expectedRevision + 1;
+          setBackupMessage('復元が完了しました。最新データが画面に反映されるまで少しお待ちください。');
+        } catch (error) {
+          setBackupMessage(`復元できませんでした：${error?.message || 'ファイルや通信状態を確認してください。'}`);
+        } finally {
+          setBackupBusy(false);
+          event.target.value = '';
         }
       };
 
@@ -1114,6 +1239,7 @@
             </div>
           </header>
 
+          {saveErrorMessage && <div className="mx-3 mt-2 rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 text-[10px] font-bold text-rose-800" role="alert">⚠ 保存できていません：{saveErrorMessage}</div>}
           <div className="bg-transparent border-b border-black/5 px-4 py-1.5 flex items-center justify-start gap-1.5 overflow-x-auto">
             <button onClick={() => setActiveTab('today')} className={`px-3 py-1 font-bold text-xs whitespace-nowrap transition hover-scale ${activeTab === 'today' ? themeStyles.activeTabBg : 'opacity-70 hover:opacity-100 hover:bg-black/5 rounded-lg'}`}>☀️ 本日・日めくり</button>
             <button onClick={() => { setActiveTab('eventCalendar'); setEventCalendarMonth(new Date(Number(selectedEventCalendarDate.slice(0,4)), Number(selectedEventCalendarDate.slice(5,7))-1, 1)); }} className={`px-3 py-1 font-bold text-xs whitespace-nowrap transition hover-scale ${activeTab === 'eventCalendar' ? themeStyles.activeTabBg : 'opacity-70 hover:opacity-100 hover:bg-black/5 rounded-lg'}`}>🎉 イベントカレンダー</button>
@@ -1916,6 +2042,7 @@
 
                 <div className="flex gap-1 overflow-x-auto pb-1 border-b text-[11px] font-bold">
                   <button onClick={() => setSettingsTab('account')} className={`px-2.5 py-1.5 rounded-xl ${settingsTab === 'account' ? 'bg-indigo-600 text-white' : 'bg-black/5'}`}>👤 アカウント</button>
+                  <button onClick={() => setSettingsTab('backup')} className={`px-2.5 py-1.5 rounded-xl ${settingsTab === 'backup' ? 'bg-indigo-600 text-white' : 'bg-black/5'}`}>💾 バックアップ</button>
                   <button onClick={() => setSettingsTab('alert')} className={`px-2.5 py-1.5 rounded-xl ${settingsTab === 'alert' ? 'bg-indigo-600 text-white' : 'bg-black/5'}`}>🔔 給料・通知</button>
                   <button onClick={() => setSettingsTab('work')} className={`px-2.5 py-1.5 rounded-xl ${settingsTab === 'work' ? 'bg-indigo-600 text-white' : 'bg-black/5'}`}>💼 勤務テンプレ</button>
                   <button onClick={() => setSettingsTab('integrations')} className={`px-2.5 py-1.5 rounded-xl ${settingsTab === 'integrations' ? 'bg-indigo-600 text-white' : 'bg-black/5'}`}>🔗 連携</button>
@@ -1936,6 +2063,23 @@
                     </div>
                     <button type="submit" className="w-full bg-indigo-600 text-white py-2 rounded-xl text-xs font-bold">パスワード変更</button>
                   </form>
+                )}
+
+                {settingsTab === 'backup' && (
+                  <div className="space-y-3 pt-1">
+                    <div className="rounded-xl border border-indigo-200 bg-indigo-50 p-3 space-y-2">
+                      <div className="font-extrabold text-xs text-indigo-950">💾 データのバックアップ</div>
+                      <p className="text-[10px] leading-relaxed text-indigo-900">Firestoreサーバー上の最新データをJSONファイルとして端末に保存します。大きな設定を終えたときや、定期的な保管にご利用ください。バックアップはこのアカウント専用です。</p>
+                      <button type="button" onClick={createDataBackup} disabled={backupBusy || dataStatus !== 'ready'} className="w-full rounded-lg bg-indigo-600 text-white py-2.5 text-xs font-bold disabled:opacity-50">{backupBusy ? '処理中...' : '⬇ バックアップを作成'}</button>
+                    </div>
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 space-y-2">
+                      <div className="font-extrabold text-xs text-amber-950">↩ バックアップから復元</div>
+                      <p className="text-[10px] leading-relaxed text-amber-900">同じアカウントで作成したJSONバックアップを選択します。復元すると現在のデータ全体がバックアップ時点の内容に置き換わります。実行前に現在のデータもバックアップしてください。</p>
+                      <input type="file" accept=".json,application/json" onChange={restoreDataBackup} disabled={backupBusy || dataStatus !== 'ready'} className="block w-full text-[10px] file:mr-2 file:rounded-lg file:border-0 file:bg-amber-600 file:px-3 file:py-2 file:text-white file:font-bold disabled:opacity-50" />
+                    </div>
+                    {backupMessage && <div className="rounded-lg border border-slate-200 bg-slate-50 p-2 text-[10px] leading-relaxed text-slate-700 break-words">{backupMessage}</div>}
+                    <p className="text-[9px] leading-relaxed text-slate-500">※バックアップファイルはアプリのサーバーには保管されません。ダウンロード後、iPhoneの「ファイル」など安全な場所に保存してください。ファイルを紛失すると復元できません。</p>
+                  </div>
                 )}
 
                 {settingsTab === 'alert' && (
