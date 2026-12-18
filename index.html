@@ -49,7 +49,7 @@
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
     import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, updatePassword } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
-    import { getFirestore, doc, setDoc, getDoc, onSnapshot, collection, addDoc } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+    import { getFirestore, doc, setDoc, getDoc, onSnapshot, collection, addDoc, runTransaction } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
     const firebaseConfig = {
       apiKey: "AIzaSyAoNZm6KwPQuWbC0W65sOh4soLMx1UoUrQ",
@@ -65,11 +65,11 @@
     const auth = getAuth(app);
     const db = getFirestore(app);
 
-    window.firebaseApp = { auth, db, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, doc, setDoc, getDoc, onSnapshot, collection, addDoc, updatePassword };
+    window.firebaseApp = { auth, db, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, doc, setDoc, getDoc, onSnapshot, collection, addDoc, updatePassword, runTransaction };
   </script>
 
   <script type="text/babel">
-    const { useState, useEffect } = React;
+    const { useState, useEffect, useRef } = React;
 
     const PREFECTURES = [
       { name: '愛知県 (豊橋/名古屋)', code: '230000' },
@@ -138,6 +138,9 @@
       const [authMode, setAuthMode] = useState('login'); 
       const [isLoggedIn, setIsLoggedIn] = useState(false);
       const [currentUser, setCurrentUser] = useState(null);
+      const [dataStatus, setDataStatus] = useState('idle'); // idle / loading / ready / error
+      const [dataLoadError, setDataLoadError] = useState('');
+      const dataReadyUidRef = useRef(null);
       const [customIdInput, setCustomIdInput] = useState('');
       const [passwordInput, setPasswordInput] = useState('');
       const [authError, setAuthError] = useState('');
@@ -230,71 +233,135 @@
       const [bridgeMessage, setBridgeMessage] = useState('');
       const [bridgeError, setBridgeError] = useState('');
 
+      // Birthday Palette連携（テレビ予定表連携とは別管理）
+      const [birthdayCodeInput, setBirthdayCodeInput] = useState('');
+      const [birthdayLinked, setBirthdayLinked] = useState(false);
+      const [birthdayChecking, setBirthdayChecking] = useState(false);
+      const [birthdayPeople, setBirthdayPeople] = useState([]);
+      const [birthdayLoading, setBirthdayLoading] = useState(false);
+      const [birthdayMessage, setBirthdayMessage] = useState('');
+      const [birthdayError, setBirthdayError] = useState('');
+
 
       useEffect(() => {
-        const checkFirebaseReady = setInterval(() => {
-          if (window.firebaseApp) {
-            clearInterval(checkFirebaseReady);
-            const { auth, onAuthStateChanged, db, doc, onSnapshot } = window.firebaseApp;
+        let cancelled = false;
+        let authUnsubscribe = null;
+        let dataUnsubscribe = null;
+        let checkFirebaseReady = null;
 
-            onAuthStateChanged(auth, (user) => {
-              if (user) {
-                setCurrentUser(user);
+        const startAuthListener = () => {
+          if (!window.firebaseApp || cancelled) return;
+          clearInterval(checkFirebaseReady);
+          const { auth, onAuthStateChanged, db, doc, onSnapshot, runTransaction } = window.firebaseApp;
+
+          authUnsubscribe = onAuthStateChanged(auth, (user) => {
+            if (dataUnsubscribe) {
+              dataUnsubscribe();
+              dataUnsubscribe = null;
+            }
+            dataReadyUidRef.current = null;
+            setIsLoggedIn(false);
+            setDataLoadError('');
+
+            if (!user) {
+              setCurrentUser(null);
+              setDataStatus('idle');
+              return;
+            }
+
+            setCurrentUser(user);
+            setDataStatus('loading');
+            const docRef = doc(db, "users", user.uid);
+            const defaultData = {
+              lists: [{ id: '1', name: 'メインリスト' }],
+              selectedListId: '1',
+              todos: [],
+              events: [],
+              shoppings: [],
+              customIcons: [],
+              trash: [],
+              memos: [],
+              locationCode: '230000',
+              theme: 'simple',
+              workHours: {},
+              defaultWorkStart: '09:00',
+              defaultWorkEnd: '18:00',
+              payday: '25',
+              paydayAdjustment: 'prev',
+              holidays: [],
+              memberNames: ['自分', '家族'],
+              essentialNoticeDays: 7
+            };
+
+            // サーバー上のドキュメントをトランザクションで確認。
+            // 本当に存在しない場合だけ初期データを作成し、キャッシュ由来の
+            // 一時的な「存在しない」判定では既存データを初期化しない。
+            runTransaction(db, async (transaction) => {
+              const serverDoc = await transaction.get(docRef);
+              if (!serverDoc.exists()) transaction.set(docRef, defaultData);
+            }).then(() => {
+              if (cancelled || auth.currentUser?.uid !== user.uid) return;
+
+              dataUnsubscribe = onSnapshot(docRef, { includeMetadataChanges: true }, (docSnap) => {
+                // キャッシュの内容ではログイン完了・保存許可にしない。
+                if (docSnap.metadata.fromCache) return;
+                if (!docSnap.exists()) {
+                  dataReadyUidRef.current = null;
+                  setIsLoggedIn(false);
+                  setDataStatus('error');
+                  setDataLoadError('サーバー上のデータを確認できませんでした。データ保護のため編集と保存を停止しています。');
+                  return;
+                }
+
+                const data = docSnap.data();
+                if (data.lists) setLists(data.lists);
+                if (data.selectedListId) setSelectedListId(data.selectedListId);
+                if (data.todos) setTodos(data.todos);
+                if (data.events) setEvents(data.events);
+                if (data.shoppings) setShoppings(data.shoppings);
+                if (Array.isArray(data.customIcons)) setCustomIcons(data.customIcons);
+                if (data.trash) setTrash(data.trash);
+                if (data.memos) setMemos(data.memos);
+                if (data.locationCode) setLocationCode(data.locationCode);
+                if (data.theme) setTheme(data.theme);
+                if (data.workHours) setWorkHours(data.workHours);
+                if (data.defaultWorkStart) setDefaultWorkStart(data.defaultWorkStart);
+                if (data.defaultWorkEnd) setDefaultWorkEnd(data.defaultWorkEnd);
+                if (data.payday) setPayday(data.payday);
+                if (data.paydayAdjustment) setPaydayAdjustment(data.paydayAdjustment);
+                if (data.holidays) setHolidays(data.holidays);
+                if (data.memberNames) setMemberNames(data.memberNames);
+                if (data.essentialNoticeDays) setEssentialNoticeDays(data.essentialNoticeDays);
+
+                // サーバーから実データを受信した後にだけ編集・自動保存を許可。
+                dataReadyUidRef.current = user.uid;
+                setDataStatus('ready');
                 setIsLoggedIn(true);
-
-                const docRef = doc(db, "users", user.uid);
-                onSnapshot(docRef, (docSnap) => {
-                  if (docSnap.exists()) {
-                    const data = docSnap.data();
-                    if (data.lists) setLists(data.lists);
-                    if (data.selectedListId) setSelectedListId(data.selectedListId);
-                    if (data.todos) setTodos(data.todos);
-                    if (data.events) setEvents(data.events);
-                    if (data.shoppings) setShoppings(data.shoppings);
-                    if (Array.isArray(data.customIcons)) setCustomIcons(data.customIcons);
-                    if (data.trash) setTrash(data.trash);
-                    if (data.memos) setMemos(data.memos);
-                    if (data.locationCode) setLocationCode(data.locationCode);
-                    if (data.theme) setTheme(data.theme);
-                    if (data.workHours) setWorkHours(data.workHours);
-                    if (data.defaultWorkStart) setDefaultWorkStart(data.defaultWorkStart);
-                    if (data.defaultWorkEnd) setDefaultWorkEnd(data.defaultWorkEnd);
-                    if (data.payday) setPayday(data.payday);
-                    if (data.paydayAdjustment) setPaydayAdjustment(data.paydayAdjustment);
-                    if (data.holidays) setHolidays(data.holidays);
-                    if (data.memberNames) setMemberNames(data.memberNames);
-                    if (data.essentialNoticeDays) setEssentialNoticeDays(data.essentialNoticeDays);
-                  } else {
-                    const defaultData = {
-                      lists: [{ id: '1', name: 'メインリスト' }],
-                      selectedListId: '1',
-                      todos: [],
-                      events: [],
-                      shoppings: [],
-                      customIcons: [],
-                      trash: [],
-                      memos: [],
-                      locationCode: '230000',
-                      theme: 'simple',
-                      workHours: {},
-                      defaultWorkStart: '09:00',
-                      defaultWorkEnd: '18:00',
-                      payday: '25',
-                      paydayAdjustment: 'prev',
-                      holidays: [],
-                      memberNames: ['自分', '家族'],
-                      essentialNoticeDays: 7
-                    };
-                    setDoc(docRef, defaultData);
-                  }
-                });
-              } else {
-                setCurrentUser(null);
+              }, (error) => {
+                dataReadyUidRef.current = null;
                 setIsLoggedIn(false);
-              }
+                setDataStatus('error');
+                setDataLoadError(error?.message || 'Firestoreの読み込みに失敗しました。');
+              });
+            }).catch((error) => {
+              dataReadyUidRef.current = null;
+              setIsLoggedIn(false);
+              setDataStatus('error');
+              setDataLoadError(error?.message || 'サーバー上のデータを確認できませんでした。');
             });
-          }
-        }, 100);
+          });
+        };
+
+        checkFirebaseReady = setInterval(startAuthListener, 100);
+        startAuthListener();
+
+        return () => {
+          cancelled = true;
+          if (checkFirebaseReady) clearInterval(checkFirebaseReady);
+          if (dataUnsubscribe) dataUnsubscribe();
+          if (authUnsubscribe) authUnsubscribe();
+          dataReadyUidRef.current = null;
+        };
       }, []);
 
       useEffect(() => { if (window.lucide) window.lucide.createIcons(); });
@@ -307,6 +374,67 @@
           'Authorization': `Bearer ${token}`,
           ...(includeRole ? { 'X-Bridge-App': 'todo' } : {})
         };
+      };
+
+      const getBirthdayHeaders = async () => {
+        if (!currentUser) throw new Error('ログイン情報を確認できません。再ログインしてください。');
+        return { 'Authorization': `Bearer ${await currentUser.getIdToken()}`, 'X-Bridge-App': 'todo' };
+      };
+
+      const checkBirthdayLinkStatus = async () => {
+        if (!currentUser) return;
+        setBirthdayChecking(true);
+        setBirthdayError('');
+        try {
+          const headers = await getBirthdayHeaders();
+          const response = await fetch(`${BRIDGE_BASE_URL}/api/birthday/link/status`, { headers });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.message || '誕生日連携の状態を確認できませんでした。');
+          setBirthdayLinked(!!data.linked);
+        } catch (err) {
+          setBirthdayError(err.message || '誕生日連携の状態を確認できませんでした。');
+        } finally {
+          setBirthdayChecking(false);
+        }
+      };
+
+      const redeemBirthdayCode = async (e) => {
+        e.preventDefault();
+        if (!birthdayCodeInput.trim()) return;
+        setBirthdayMessage('');
+        setBirthdayError('');
+        try {
+          const headers = await getBirthdayHeaders();
+          headers['Content-Type'] = 'application/json';
+          const response = await fetch(`${BRIDGE_BASE_URL}/api/birthday/link/redeem`, {
+            method: 'POST', headers, body: JSON.stringify({ code: birthdayCodeInput.trim() })
+          });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.message || '連携コードを確認できませんでした。');
+          setBirthdayLinked(true);
+          setBirthdayCodeInput('');
+          setBirthdayPeople([]);
+          setBirthdayMessage('Birthday Paletteと連携しました。');
+        } catch (err) {
+          setBirthdayError(err.message || '誕生日連携に失敗しました。');
+        }
+      };
+
+      const unlinkBirthdayFromTodo = async () => {
+        if (!confirm('Birthday Paletteとの連携を解除しますか？')) return;
+        setBirthdayMessage('');
+        setBirthdayError('');
+        try {
+          const headers = await getBirthdayHeaders();
+          const response = await fetch(`${BRIDGE_BASE_URL}/api/birthday/link`, { method: 'DELETE', headers });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.message || '誕生日連携を解除できませんでした。');
+          setBirthdayLinked(false);
+          setBirthdayPeople([]);
+          setBirthdayMessage('誕生日連携を解除しました。');
+        } catch (err) {
+          setBirthdayError(err.message || '誕生日連携を解除できませんでした。');
+        }
       };
 
       const checkBridgeStatus = async () => {
@@ -375,6 +503,14 @@
       }, [isLoggedIn, currentUser]);
 
       useEffect(() => {
+        if (isLoggedIn && currentUser) checkBirthdayLinkStatus();
+        else {
+          setBirthdayLinked(false);
+          setBirthdayPeople([]);
+        }
+      }, [isLoggedIn, currentUser]);
+
+      useEffect(() => {
         let cancelled = false;
         const loadSchedules = async () => {
           if (!isLoggedIn || !currentUser || !bridgeLinked || !viewingDateStr) {
@@ -400,6 +536,33 @@
         loadSchedules();
         return () => { cancelled = true; };
       }, [isLoggedIn, currentUser, bridgeLinked, viewingDateStr]);
+
+      useEffect(() => {
+        let cancelled = false;
+        const loadBirthdays = async () => {
+          if (!isLoggedIn || !currentUser || !birthdayLinked || !viewingDateStr) {
+            setBirthdayPeople([]);
+            return;
+          }
+          setBirthdayLoading(true);
+          try {
+            const headers = await getBirthdayHeaders();
+            const response = await fetch(`${BRIDGE_BASE_URL}/api/birthdays?date=${encodeURIComponent(viewingDateStr)}`, { headers });
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.message || '誕生日を読み込めませんでした。');
+            if (!cancelled) {
+              setBirthdayPeople(Array.isArray(data.birthdays) ? data.birthdays : []);
+              if (data.linked === false) setBirthdayLinked(false);
+            }
+          } catch (err) {
+            if (!cancelled) setBirthdayError(err.message || '誕生日を読み込めませんでした。');
+          } finally {
+            if (!cancelled) setBirthdayLoading(false);
+          }
+        };
+        loadBirthdays();
+        return () => { cancelled = true; };
+      }, [isLoggedIn, currentUser, birthdayLinked, viewingDateStr]);
 
       // 日付指定の買い物が期限を過ぎても未完了なら、日付未定リストへ戻す
       useEffect(() => {
@@ -432,17 +595,19 @@
       }, [locationCode, isLoggedIn]);
 
       const saveUserDataToFirebase = async (overrides = {}) => {
-        if (!currentUser) return;
+        // 読み込み完了前・別アカウント切替中の保存を拒否する。
+        if (!currentUser || dataReadyUidRef.current !== currentUser.uid) return;
+        const payload = { ...overrides };
+        // 変更対象だけを書き込む。別端末の古いstateで他の項目まで
+        // まとめて上書きしてしまう事故を防ぐ。
+        if (Object.keys(payload).length === 0) return;
         const { db, doc, setDoc } = window.firebaseApp;
         const docRef = doc(db, "users", currentUser.uid);
-        
-        const payload = {
-          lists, selectedListId, todos, events, shoppings, customIcons, trash, memos, locationCode,
-          theme, workHours, defaultWorkStart, defaultWorkEnd, payday, paydayAdjustment, holidays,
-          memberNames, essentialNoticeDays, ...overrides
-        };
-
-        await setDoc(docRef, payload, { merge: true });
+        try {
+          await setDoc(docRef, payload, { merge: true });
+        } catch (error) {
+          console.error('Firestoreへの保存に失敗しました。', error);
+        }
       };
 
       const formatEmailFromId = (id) => `${id.trim().toLowerCase()}@app.local`;
@@ -868,6 +1033,31 @@
         fontStyle: 'font-sans'
       };
 
+      if (currentUser && dataStatus === 'loading') {
+        return (
+          <div className="min-h-screen flex items-center justify-center bg-slate-950 p-6 text-slate-100">
+            <div className="w-full max-w-sm rounded-3xl border border-slate-800 bg-slate-900 p-7 text-center shadow-2xl">
+              <div className="mx-auto mb-4 h-8 w-8 animate-spin rounded-full border-4 border-slate-700 border-t-blue-500"></div>
+              <h1 className="text-base font-bold">データを確認しています</h1>
+              <p className="mt-2 text-xs leading-6 text-slate-400">サーバー上のデータを読み込んでいます。完了するまで編集・保存はできません。</p>
+            </div>
+          </div>
+        );
+      }
+
+      if (currentUser && dataStatus === 'error') {
+        return (
+          <div className="min-h-screen flex items-center justify-center bg-slate-950 p-6 text-slate-100">
+            <div className="w-full max-w-sm rounded-3xl border border-rose-900/60 bg-slate-900 p-7 text-center shadow-2xl">
+              <h1 className="text-base font-bold text-rose-300">データを読み込めませんでした</h1>
+              <p className="mt-3 break-words text-xs leading-6 text-slate-300">{dataLoadError || '通信状態を確認して、もう一度お試しください。'}</p>
+              <p className="mt-3 text-[11px] leading-5 text-slate-400">データ保護のため、読み込みに成功するまで編集・自動保存を停止しています。現存データの初期化は行っていません。</p>
+              <button type="button" onClick={() => window.location.reload()} className="mt-5 w-full rounded-xl bg-blue-600 py-3 text-xs font-bold text-white">再読み込み</button>
+            </div>
+          </div>
+        );
+      }
+
       if (!isLoggedIn) {
         return (
           <div className="min-h-screen flex items-center justify-center bg-slate-950 p-4">
@@ -1008,8 +1198,8 @@
                         <span>💼 仕事時間: 未設定</span>
                       </div>
                     ) : viewingWorkHours.type === 'off' ? (
-                      <div className="bg-slate-100 border border-slate-200 rounded-lg px-2.5 py-1 flex items-center justify-between text-slate-500 font-bold text-[11px]">
-                        <span>💼 仕事時間: 未設定</span>
+                      <div className="bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1 flex items-center justify-between text-amber-800 font-bold text-[11px]">
+                        <span>☀️ 休日</span>
                       </div>
                     ) : (
                       <div className="bg-blue-500/10 border border-blue-500/35 rounded-lg px-2.5 py-1 flex items-center justify-between text-blue-700 font-bold text-[11px]">
@@ -1050,6 +1240,30 @@
                       </div>
                     )}
                   </div>
+
+                  {/* Birthday Paletteから取得した当日の誕生日（表示専用） */}
+                  {birthdayLinked && (
+                    <div className="pt-3 border-t border-rose-100 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="font-extrabold text-sm text-rose-900 flex items-center gap-1.5">🎂 誕生日 <span className="text-[10px] bg-rose-100 text-rose-800 px-2 py-0.5 rounded-full">{birthdayPeople.length}人</span></div>
+                        <span className="text-[9px] text-rose-700">Birthday Paletteと同期</span>
+                      </div>
+                      {birthdayLoading ? (
+                        <div className="text-center text-rose-700 text-[10px] py-3">誕生日を読み込み中...</div>
+                      ) : birthdayPeople.length === 0 ? (
+                        <div className="text-center bg-rose-50 rounded-xl border border-dashed border-rose-200 py-3 text-[10px] text-rose-700">この日の誕生日は登録されていません</div>
+                      ) : (
+                        <div className="flex flex-wrap gap-2">
+                          {birthdayPeople.map(person => (
+                            <div key={person.id} className="flex items-center gap-2 rounded-xl border border-rose-100 bg-rose-50/80 px-2.5 py-2 min-w-0">
+                              {person.imageUrl ? <img src={person.imageUrl} alt="" className="w-8 h-8 rounded-lg object-cover shrink-0" /> : <span className="w-8 h-8 rounded-lg grid place-items-center text-sm shrink-0" style={{ backgroundColor: person.color || '#f2a9be' }}>🎂</span>}
+                              <span className="font-extrabold text-[11px] text-rose-950 break-words">{person.name}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* テレビ予定表から取得した当日の番組（表示専用） */}
                   {bridgeLinked && (
@@ -1340,6 +1554,9 @@
                         </div>
 
                         <div className="space-y-0.5 overflow-hidden flex-1 mt-0.5">
+                          {dayWork && dayWork.type === 'off' && (
+                            <div className="text-[8px] bg-amber-100 text-amber-900 border border-amber-200 font-extrabold px-1 rounded truncate">☀️ 休日</div>
+                          )}
                           {dayWork && dayWork.type === 'time' && (
                             <div className="text-[8px] bg-blue-100 text-blue-800 font-bold px-1 rounded truncate">💼 {dayWork.start}-{dayWork.end}</div>
                           )}
@@ -1375,7 +1592,7 @@
                 </div>
 
                 <div className="text-[10px] opacity-70 shrink-0">
-                  💡 「未定」や「休み」を選んだ日はカレンダーに何も表示されず、一括登録画面だけに選択状態が記録されます。
+                  💡 「未定」は時間欄が空欄になります。時間欄をタッチすると時刻を設定できます。「休み」はカレンダーにも休日として表示されます。
                 </div>
 
                 <form onSubmit={handleSaveTableBulkWorkHours} className="space-y-2.5 flex-1 flex flex-col min-h-0">
@@ -1404,27 +1621,41 @@
                             <input 
                               type="time" 
                               value={row.start} 
-                              disabled={!isTimeType}
+                              disabled={isOffType}
+                              onFocus={() => {
+                                if (!isTimeType) {
+                                  const next = { ...bulkEditRows };
+                                  next[dateStr].type = 'time';
+                                  setBulkEditRows(next);
+                                }
+                              }}
                               onChange={(e) => {
                                 const next = { ...bulkEditRows };
                                 next[dateStr].start = e.target.value;
                                 next[dateStr].type = 'time';
                                 setBulkEditRows(next);
                               }} 
-                              className={`px-1 py-1 border rounded-lg text-[10px] font-bold text-center w-16 shrink-0 ${isTimeType ? 'bg-white text-slate-800' : 'bg-slate-100 text-slate-400'}`} 
+                              className={`px-1 py-1 border rounded-lg text-[10px] font-bold text-center w-16 shrink-0 ${isOffType ? 'bg-slate-100 text-slate-400' : 'bg-white text-slate-800'}`} 
                             />
                             <span className="opacity-40 text-[9px]">〜</span>
                             <input 
                               type="time" 
                               value={row.end} 
-                              disabled={!isTimeType}
+                              disabled={isOffType}
+                              onFocus={() => {
+                                if (!isTimeType) {
+                                  const next = { ...bulkEditRows };
+                                  next[dateStr].type = 'time';
+                                  setBulkEditRows(next);
+                                }
+                              }}
                               onChange={(e) => {
                                 const next = { ...bulkEditRows };
                                 next[dateStr].end = e.target.value;
                                 next[dateStr].type = 'time';
                                 setBulkEditRows(next);
                               }} 
-                              className={`px-1 py-1 border rounded-lg text-[10px] font-bold text-center w-16 shrink-0 ${isTimeType ? 'bg-white text-slate-800' : 'bg-slate-100 text-slate-400'}`} 
+                              className={`px-1 py-1 border rounded-lg text-[10px] font-bold text-center w-16 shrink-0 ${isOffType ? 'bg-slate-100 text-slate-400' : 'bg-white text-slate-800'}`} 
                             />
                             
                             {/* 未定ボタン (選択中はダークカラーで強調) */}
@@ -1677,7 +1908,7 @@
           {/* 設定モーダル */}
           {isSettingsOpen && (
             <div className="fixed inset-0 bg-slate-950/70 flex items-center justify-center p-3 z-50">
-              <div className="bg-white rounded-3xl w-full max-w-sm p-4 shadow-2xl border space-y-3">
+              <div className="bg-white rounded-3xl w-full max-w-sm max-h-[90vh] overflow-y-auto p-4 shadow-2xl border space-y-3">
                 <div className="flex items-center justify-between border-b pb-2">
                   <h2 className="text-xs font-black">⚙️ 設定 (Cloud Sync)</h2>
                   <button onClick={() => setIsSettingsOpen(false)} className="p-1"><i data-lucide="x" className="w-4 h-4"></i></button>
@@ -1687,7 +1918,7 @@
                   <button onClick={() => setSettingsTab('account')} className={`px-2.5 py-1.5 rounded-xl ${settingsTab === 'account' ? 'bg-indigo-600 text-white' : 'bg-black/5'}`}>👤 アカウント</button>
                   <button onClick={() => setSettingsTab('alert')} className={`px-2.5 py-1.5 rounded-xl ${settingsTab === 'alert' ? 'bg-indigo-600 text-white' : 'bg-black/5'}`}>🔔 給料・通知</button>
                   <button onClick={() => setSettingsTab('work')} className={`px-2.5 py-1.5 rounded-xl ${settingsTab === 'work' ? 'bg-indigo-600 text-white' : 'bg-black/5'}`}>💼 勤務テンプレ</button>
-                  <button onClick={() => setSettingsTab('tv')} className={`px-2.5 py-1.5 rounded-xl ${settingsTab === 'tv' ? 'bg-indigo-600 text-white' : 'bg-black/5'}`}>📺 TV連携</button>
+                  <button onClick={() => setSettingsTab('integrations')} className={`px-2.5 py-1.5 rounded-xl ${settingsTab === 'integrations' ? 'bg-indigo-600 text-white' : 'bg-black/5'}`}>🔗 連携</button>
                   <button onClick={() => setSettingsTab('app')} className={`px-2.5 py-1.5 rounded-xl ${settingsTab === 'app' ? 'bg-indigo-600 text-white' : 'bg-black/5'}`}>🎨 テーマ</button>
                   <button onClick={() => setSettingsTab('feedback')} className={`px-2.5 py-1.5 rounded-xl ${settingsTab === 'feedback' ? 'bg-indigo-600 text-white' : 'bg-black/5'}`}>💬 要望</button>
                 </div>
@@ -1737,8 +1968,12 @@
                   </div>
                 )}
 
-                {settingsTab === 'tv' && (
+
+                {settingsTab === 'integrations' && (
                   <div className="space-y-3 pt-1">
+                    <div className="text-[10px] text-slate-500">外部カレンダーとの接続をまとめて管理します。今後追加する連携もここに表示します。</div>
+                    <div className="space-y-3">
+<div className="space-y-3 pt-1">
                     <div className="rounded-xl border border-cyan-200 bg-cyan-50 p-3 space-y-2">
                       <div className="font-extrabold text-xs text-cyan-950">📺 テレビ予定表との連携</div>
                       <div className="text-[10px] leading-relaxed text-cyan-900">テレビ予定表で発行した連携コードを入力すると、このToDoカレンダーの日付ページに番組予定が表示されます。番組データは読み取り専用で、ToDo側から変更しません。</div>
@@ -1758,6 +1993,30 @@
                         <button type="button" onClick={unlinkBridgeFromTodo} className="w-full rounded-lg border border-rose-200 bg-white text-rose-700 py-2 text-xs font-bold">連携を解除</button>
                       )}
                       <button type="button" onClick={checkBridgeStatus} disabled={bridgeChecking} className="w-full rounded-lg border border-cyan-200 bg-white text-cyan-800 py-2 text-[10px] font-bold disabled:opacity-50">接続状態を再確認</button>
+                    </div>
+                  </div>
+<div className="space-y-3 pt-1">
+                    <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 space-y-2">
+                      <div className="font-extrabold text-xs text-rose-950">🎂 Birthday Paletteとの連携</div>
+                      <div className="text-[10px] leading-relaxed text-rose-900">Birthday Paletteで選択中のデータ枠から、誕生日の名前と画像をこのカレンダーの日付ページに表示します。テレビ予定表連携とは別の接続です。</div>
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-bold text-rose-950">接続状態</span>
+                        <span className={`font-extrabold ${birthdayLinked ? 'text-emerald-700' : 'text-slate-600'}`}>{birthdayChecking ? '確認中...' : birthdayLinked ? '● 連携中' : '○ 未連携'}</span>
+                      </div>
+                      {birthdayError && <div className="rounded-lg bg-rose-100 border border-rose-200 p-2 text-[10px] text-rose-800">{birthdayError}</div>}
+                      {birthdayMessage && <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-2 text-[10px] text-emerald-700">{birthdayMessage}</div>}
+                      {!birthdayLinked ? (
+                        <form onSubmit={redeemBirthdayCode} className="space-y-2">
+                          <label className="block text-[10px] font-bold text-rose-950">連携コード</label>
+                          <input value={birthdayCodeInput} onChange={e => setBirthdayCodeInput(e.target.value)} placeholder="Birthday Paletteで発行したコード" autoComplete="off" className="w-full rounded-lg border border-rose-200 bg-white px-3 py-2 text-xs font-bold tracking-wider" />
+                          <button type="submit" disabled={!birthdayCodeInput.trim()} className="w-full rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-40 text-white py-2 text-xs font-bold">コードを入力して連携</button>
+                        </form>
+                      ) : (
+                        <button type="button" onClick={unlinkBirthdayFromTodo} className="w-full rounded-lg border border-rose-200 bg-white text-rose-700 py-2 text-xs font-bold">連携を解除</button>
+                      )}
+                      <button type="button" onClick={checkBirthdayLinkStatus} disabled={birthdayChecking} className="w-full rounded-lg border border-rose-200 bg-white text-rose-800 py-2 text-[10px] font-bold disabled:opacity-50">接続状態を再確認</button>
+                    </div>
+                  </div>
                     </div>
                   </div>
                 )}
