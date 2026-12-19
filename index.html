@@ -49,7 +49,7 @@
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
     import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, updatePassword } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
-    import { getFirestore, doc, setDoc, getDoc, onSnapshot, collection, addDoc } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+    import { getFirestore, doc, setDoc, getDoc, getDocFromServer, onSnapshot, collection, addDoc, runTransaction } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
     const firebaseConfig = {
       apiKey: "AIzaSyAoNZm6KwPQuWbC0W65sOh4soLMx1UoUrQ",
@@ -65,11 +65,11 @@
     const auth = getAuth(app);
     const db = getFirestore(app);
 
-    window.firebaseApp = { auth, db, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, doc, setDoc, getDoc, onSnapshot, collection, addDoc, updatePassword };
+    window.firebaseApp = { auth, db, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, doc, setDoc, getDoc, getDocFromServer, onSnapshot, collection, addDoc, updatePassword, runTransaction };
   </script>
 
   <script type="text/babel">
-    const { useState, useEffect } = React;
+    const { useState, useEffect, useRef } = React;
 
     const PREFECTURES = [
       { name: '愛知県 (豊橋/名古屋)', code: '230000' },
@@ -138,6 +138,15 @@
       const [authMode, setAuthMode] = useState('login'); 
       const [isLoggedIn, setIsLoggedIn] = useState(false);
       const [currentUser, setCurrentUser] = useState(null);
+      const [dataStatus, setDataStatus] = useState('idle'); // idle / loading / ready / error
+      const [dataLoadError, setDataLoadError] = useState('');
+      const dataReadyUidRef = useRef(null);
+      const dataRevisionRef = useRef(0);
+      const saveQueueRef = useRef(Promise.resolve());
+      const saveConflictRef = useRef(false);
+      const [saveErrorMessage, setSaveErrorMessage] = useState('');
+      const [backupMessage, setBackupMessage] = useState('');
+      const [backupBusy, setBackupBusy] = useState(false);
       const [customIdInput, setCustomIdInput] = useState('');
       const [passwordInput, setPasswordInput] = useState('');
       const [authError, setAuthError] = useState('');
@@ -241,69 +250,136 @@
 
 
       useEffect(() => {
-        const checkFirebaseReady = setInterval(() => {
-          if (window.firebaseApp) {
-            clearInterval(checkFirebaseReady);
-            const { auth, onAuthStateChanged, db, doc, onSnapshot } = window.firebaseApp;
+        let cancelled = false;
+        let authUnsubscribe = null;
+        let dataUnsubscribe = null;
+        let checkFirebaseReady = null;
 
-            onAuthStateChanged(auth, (user) => {
-              if (user) {
-                setCurrentUser(user);
-                setIsLoggedIn(true);
+        const startAuthListener = () => {
+          if (!window.firebaseApp || cancelled) return;
+          clearInterval(checkFirebaseReady);
+          const { auth, onAuthStateChanged, db, doc, onSnapshot, runTransaction } = window.firebaseApp;
 
-                const docRef = doc(db, "users", user.uid);
-                onSnapshot(docRef, (docSnap) => {
-                  if (docSnap.exists()) {
-                    const data = docSnap.data();
-                    if (data.lists) setLists(data.lists);
-                    if (data.selectedListId) setSelectedListId(data.selectedListId);
-                    if (data.todos) setTodos(data.todos);
-                    if (data.events) setEvents(data.events);
-                    if (data.shoppings) setShoppings(data.shoppings);
-                    if (Array.isArray(data.customIcons)) setCustomIcons(data.customIcons);
-                    if (data.trash) setTrash(data.trash);
-                    if (data.memos) setMemos(data.memos);
-                    if (data.locationCode) setLocationCode(data.locationCode);
-                    if (data.theme) setTheme(data.theme);
-                    if (data.workHours) setWorkHours(data.workHours);
-                    if (data.defaultWorkStart) setDefaultWorkStart(data.defaultWorkStart);
-                    if (data.defaultWorkEnd) setDefaultWorkEnd(data.defaultWorkEnd);
-                    if (data.payday) setPayday(data.payday);
-                    if (data.paydayAdjustment) setPaydayAdjustment(data.paydayAdjustment);
-                    if (data.holidays) setHolidays(data.holidays);
-                    if (data.memberNames) setMemberNames(data.memberNames);
-                    if (data.essentialNoticeDays) setEssentialNoticeDays(data.essentialNoticeDays);
-                  } else {
-                    const defaultData = {
-                      lists: [{ id: '1', name: 'メインリスト' }],
-                      selectedListId: '1',
-                      todos: [],
-                      events: [],
-                      shoppings: [],
-                      customIcons: [],
-                      trash: [],
-                      memos: [],
-                      locationCode: '230000',
-                      theme: 'simple',
-                      workHours: {},
-                      defaultWorkStart: '09:00',
-                      defaultWorkEnd: '18:00',
-                      payday: '25',
-                      paydayAdjustment: 'prev',
-                      holidays: [],
-                      memberNames: ['自分', '家族'],
-                      essentialNoticeDays: 7
-                    };
-                    setDoc(docRef, defaultData);
-                  }
-                });
-              } else {
-                setCurrentUser(null);
-                setIsLoggedIn(false);
+          authUnsubscribe = onAuthStateChanged(auth, (user) => {
+            if (dataUnsubscribe) {
+              dataUnsubscribe();
+              dataUnsubscribe = null;
+            }
+            dataReadyUidRef.current = null;
+            dataRevisionRef.current = 0;
+            saveConflictRef.current = false;
+            setSaveErrorMessage('');
+            setIsLoggedIn(false);
+            setDataLoadError('');
+
+            if (!user) {
+              setCurrentUser(null);
+              setDataStatus('idle');
+              return;
+            }
+
+            setCurrentUser(user);
+            setDataStatus('loading');
+            const docRef = doc(db, "users", user.uid);
+            const defaultData = {
+              lists: [{ id: '1', name: 'メインリスト' }],
+              selectedListId: '1',
+              todos: [],
+              events: [],
+              shoppings: [],
+              customIcons: [],
+              trash: [],
+              memos: [],
+              locationCode: '230000',
+              theme: 'simple',
+              workHours: {},
+              defaultWorkStart: '09:00',
+              defaultWorkEnd: '18:00',
+              payday: '25',
+              paydayAdjustment: 'prev',
+              holidays: [],
+              memberNames: ['自分', '家族'],
+              essentialNoticeDays: 7
+            };
+
+            // サーバー上のドキュメントをトランザクションで確認。
+            // 本当に存在しない場合だけ初期データを作成し、キャッシュ由来の
+            // 一時的な「存在しない」判定では既存データを初期化しない。
+            const createdAt = Date.parse(user.metadata?.creationTime || '');
+            const signedInAt = Date.parse(user.metadata?.lastSignInTime || '');
+            const isNewlyCreatedAccount = Number.isFinite(createdAt) && Number.isFinite(signedInAt) && Math.abs(signedInAt - createdAt) < 60000;
+            runTransaction(db, async (transaction) => {
+              const serverDoc = await transaction.get(docRef);
+              if (!serverDoc.exists()) {
+                // 新規登録直後のアカウントだけ初期データを作成する。
+                // 既存アカウントの保存データが消えていた場合、空データで再初期化して隠さない。
+                if (!isNewlyCreatedAccount) throw new Error('このアカウントの保存データが見つかりません。データ保護のため初期化していません。バックアップまたは管理者による確認が必要です。');
+                transaction.set(docRef, defaultData);
               }
+            }).then(() => {
+              if (cancelled || auth.currentUser?.uid !== user.uid) return;
+
+              dataUnsubscribe = onSnapshot(docRef, { includeMetadataChanges: true }, (docSnap) => {
+                // キャッシュの内容ではログイン完了・保存許可にしない。
+                if (docSnap.metadata.fromCache) return;
+                if (!docSnap.exists()) {
+                  dataReadyUidRef.current = null;
+                  setIsLoggedIn(false);
+                  setDataStatus('error');
+                  setDataLoadError('サーバー上のデータを確認できませんでした。データ保護のため編集と保存を停止しています。');
+                  return;
+                }
+
+                const data = docSnap.data();
+                dataRevisionRef.current = Number.isInteger(data._revision) && data._revision >= 0 ? data._revision : 0;
+                if (data.lists) setLists(data.lists);
+                if (data.selectedListId) setSelectedListId(data.selectedListId);
+                if (data.todos) setTodos(data.todos);
+                if (data.events) setEvents(data.events);
+                if (data.shoppings) setShoppings(data.shoppings);
+                if (Array.isArray(data.customIcons)) setCustomIcons(data.customIcons);
+                if (data.trash) setTrash(data.trash);
+                if (data.memos) setMemos(data.memos);
+                if (data.locationCode) setLocationCode(data.locationCode);
+                if (data.theme) setTheme(data.theme);
+                if (data.workHours) setWorkHours(data.workHours);
+                if (data.defaultWorkStart) setDefaultWorkStart(data.defaultWorkStart);
+                if (data.defaultWorkEnd) setDefaultWorkEnd(data.defaultWorkEnd);
+                if (data.payday) setPayday(data.payday);
+                if (data.paydayAdjustment) setPaydayAdjustment(data.paydayAdjustment);
+                if (data.holidays) setHolidays(data.holidays);
+                if (data.memberNames) setMemberNames(data.memberNames);
+                if (data.essentialNoticeDays) setEssentialNoticeDays(data.essentialNoticeDays);
+
+                // サーバーから実データを受信した後にだけ編集・自動保存を許可。
+                dataReadyUidRef.current = user.uid;
+                setDataStatus('ready');
+                setIsLoggedIn(true);
+              }, (error) => {
+                dataReadyUidRef.current = null;
+                setIsLoggedIn(false);
+                setDataStatus('error');
+                setDataLoadError(error?.message || 'Firestoreの読み込みに失敗しました。');
+              });
+            }).catch((error) => {
+              dataReadyUidRef.current = null;
+              setIsLoggedIn(false);
+              setDataStatus('error');
+              setDataLoadError(error?.message || 'サーバー上のデータを確認できませんでした。');
             });
-          }
-        }, 100);
+          });
+        };
+
+        checkFirebaseReady = setInterval(startAuthListener, 100);
+        startAuthListener();
+
+        return () => {
+          cancelled = true;
+          if (checkFirebaseReady) clearInterval(checkFirebaseReady);
+          if (dataUnsubscribe) dataUnsubscribe();
+          if (authUnsubscribe) authUnsubscribe();
+          dataReadyUidRef.current = null;
+        };
       }, []);
 
       useEffect(() => { if (window.lucide) window.lucide.createIcons(); });
@@ -536,18 +612,127 @@
           .catch(() => setWeather({ text: '晴れ時々くもり', icon: '🌤️' }));
       }, [locationCode, isLoggedIn]);
 
-      const saveUserDataToFirebase = async (overrides = {}) => {
-        if (!currentUser) return;
-        const { db, doc, setDoc } = window.firebaseApp;
-        const docRef = doc(db, "users", currentUser.uid);
-        
-        const payload = {
-          lists, selectedListId, todos, events, shoppings, customIcons, trash, memos, locationCode,
-          theme, workHours, defaultWorkStart, defaultWorkEnd, payday, paydayAdjustment, holidays,
-          memberNames, essentialNoticeDays, ...overrides
+      const saveUserDataToFirebase = (overrides = {}) => {
+        // 読み込み完了前・別アカウント切替中の保存を拒否する。
+        if (!currentUser || dataReadyUidRef.current !== currentUser.uid || dataStatus !== 'ready') return Promise.resolve(false);
+        const payload = { ...overrides };
+        if (Object.keys(payload).length === 0) return Promise.resolve(true);
+        const saveUid = currentUser.uid;
+        const { db, doc, runTransaction } = window.firebaseApp;
+        const docRef = doc(db, "users", saveUid);
+
+        // 保存を直列化し、Firestore上のrevisionが端末の最終確認値と一致する場合だけ更新する。
+        // 別端末が先に更新していた場合は古い配列で上書きせず、保存を止めて利用者に知らせる。
+        const performSave = async () => {
+          if (!currentUser || currentUser.uid !== saveUid || dataReadyUidRef.current !== saveUid || dataStatus !== 'ready') return false;
+          if (saveConflictRef.current) return false;
+          const expectedRevision = dataRevisionRef.current;
+          try {
+            await runTransaction(db, async (transaction) => {
+              const latest = await transaction.get(docRef);
+              if (!latest.exists()) throw new Error('保存先データが見つかりません。安全のため保存を停止しました。');
+              const actualRevision = Number.isInteger(latest.data()._revision) && latest.data()._revision >= 0 ? latest.data()._revision : 0;
+              if (actualRevision !== expectedRevision) {
+                const conflict = new Error('別の端末で先にデータが更新されました。画面を再読み込みして最新データを確認してから、もう一度操作してください。');
+                conflict.code = 'stale-data';
+                throw conflict;
+              }
+              transaction.set(docRef, { ...payload, _revision: actualRevision + 1 }, { merge: true });
+            });
+            dataRevisionRef.current = expectedRevision + 1;
+            setSaveErrorMessage('');
+            return true;
+          } catch (error) {
+            console.error('Firestoreへの保存に失敗しました。', error);
+            if (error?.code === 'stale-data' || String(error?.message || '').includes('別の端末')) saveConflictRef.current = true;
+            setSaveErrorMessage(error?.message || '保存に失敗しました。通信状態を確認してください。');
+            return false;
+          }
         };
 
-        await setDoc(docRef, payload, { merge: true });
+        const queuedSave = saveQueueRef.current.then(performSave, performSave);
+        saveQueueRef.current = queuedSave.then(() => undefined, () => undefined);
+        return queuedSave;
+      };
+
+      const createDataBackup = async () => {
+        if (!currentUser || dataReadyUidRef.current !== currentUser.uid || dataStatus !== 'ready') {
+          setBackupMessage('データの読み込みが完了してからバックアップしてください。');
+          return;
+        }
+        setBackupBusy(true);
+        setBackupMessage('サーバー上の最新データを確認しています...');
+        try {
+          const { db, doc, getDocFromServer } = window.firebaseApp;
+          const snapshot = await getDocFromServer(doc(db, 'users', currentUser.uid));
+          if (!snapshot.exists()) throw new Error('サーバー上に保存データが見つかりません。');
+          const backup = {
+            format: 'todo-calendar-backup',
+            version: 1,
+            projectId: 'g-account-6f48b',
+            uid: currentUser.uid,
+            exportedAt: new Date().toISOString(),
+            data: snapshot.data()
+          };
+          const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+          link.href = url;
+          link.download = `todo-calendar-backup-${stamp}.json`;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1500);
+          setBackupMessage('バックアップを作成しました。端末の「ファイル」などに保管してください。');
+        } catch (error) {
+          setBackupMessage(`バックアップに失敗しました：${error?.message || '通信状態を確認してください。'}`);
+        } finally {
+          setBackupBusy(false);
+        }
+      };
+
+      const restoreDataBackup = async (event) => {
+        const file = event.target.files?.[0];
+        if (!file) return;
+        setBackupBusy(true);
+        setBackupMessage('バックアップファイルを確認しています...');
+        try {
+          const backup = JSON.parse(await file.text());
+          if (backup?.format !== 'todo-calendar-backup' || backup?.version !== 1 || backup?.projectId !== 'g-account-6f48b') {
+            throw new Error('このアプリの有効なバックアップファイルではありません。');
+          }
+          if (!currentUser || backup.uid !== currentUser.uid || dataReadyUidRef.current !== currentUser.uid || dataStatus !== 'ready') {
+            throw new Error('バックアップを作成したアカウントと現在のログインアカウントが一致しません。');
+          }
+          const d = backup.data;
+          if (!d || !Array.isArray(d.lists) || !Array.isArray(d.todos) || !Array.isArray(d.events) || !Array.isArray(d.shoppings) || !Array.isArray(d.memos) || !d.workHours || typeof d.workHours !== 'object') {
+            throw new Error('バックアップのデータ形式が不完全です。復元は行いませんでした。');
+          }
+          const exportedAt = backup.exportedAt ? new Date(backup.exportedAt).toLocaleString('ja-JP') : '日時不明';
+          if (!window.confirm(`バックアップ日時：${exportedAt}\n\n現在のデータをこのバックアップの内容に置き換えます。\n復元後に元へ戻すには、現在のデータのバックアップが必要です。\n\n続けますか？`)) {
+            setBackupMessage('復元をキャンセルしました。');
+            return;
+          }
+          const restoreUid = currentUser.uid;
+          const { db, doc, runTransaction } = window.firebaseApp;
+          const docRef = doc(db, 'users', restoreUid);
+          const expectedRevision = dataRevisionRef.current;
+          await runTransaction(db, async (transaction) => {
+            const latest = await transaction.get(docRef);
+            if (!latest.exists()) throw new Error('現在の保存データが見つかりません。');
+            const actualRevision = Number.isInteger(latest.data()._revision) && latest.data()._revision >= 0 ? latest.data()._revision : 0;
+            if (actualRevision !== expectedRevision) throw new Error('別の端末でデータが更新されています。画面を再読み込みしてから復元してください。');
+            transaction.set(docRef, { ...d, _revision: actualRevision + 1 });
+          });
+          dataRevisionRef.current = expectedRevision + 1;
+          setBackupMessage('復元が完了しました。最新データが画面に反映されるまで少しお待ちください。');
+        } catch (error) {
+          setBackupMessage(`復元できませんでした：${error?.message || 'ファイルや通信状態を確認してください。'}`);
+        } finally {
+          setBackupBusy(false);
+          event.target.value = '';
+        }
       };
 
       const formatEmailFromId = (id) => `${id.trim().toLowerCase()}@app.local`;
@@ -973,6 +1158,31 @@
         fontStyle: 'font-sans'
       };
 
+      if (currentUser && dataStatus === 'loading') {
+        return (
+          <div className="min-h-screen flex items-center justify-center bg-slate-950 p-6 text-slate-100">
+            <div className="w-full max-w-sm rounded-3xl border border-slate-800 bg-slate-900 p-7 text-center shadow-2xl">
+              <div className="mx-auto mb-4 h-8 w-8 animate-spin rounded-full border-4 border-slate-700 border-t-blue-500"></div>
+              <h1 className="text-base font-bold">データを確認しています</h1>
+              <p className="mt-2 text-xs leading-6 text-slate-400">サーバー上のデータを読み込んでいます。完了するまで編集・保存はできません。</p>
+            </div>
+          </div>
+        );
+      }
+
+      if (currentUser && dataStatus === 'error') {
+        return (
+          <div className="min-h-screen flex items-center justify-center bg-slate-950 p-6 text-slate-100">
+            <div className="w-full max-w-sm rounded-3xl border border-rose-900/60 bg-slate-900 p-7 text-center shadow-2xl">
+              <h1 className="text-base font-bold text-rose-300">データを読み込めませんでした</h1>
+              <p className="mt-3 break-words text-xs leading-6 text-slate-300">{dataLoadError || '通信状態を確認して、もう一度お試しください。'}</p>
+              <p className="mt-3 text-[11px] leading-5 text-slate-400">データ保護のため、読み込みに成功するまで編集・自動保存を停止しています。現存データの初期化は行っていません。</p>
+              <button type="button" onClick={() => window.location.reload()} className="mt-5 w-full rounded-xl bg-blue-600 py-3 text-xs font-bold text-white">再読み込み</button>
+            </div>
+          </div>
+        );
+      }
+
       if (!isLoggedIn) {
         return (
           <div className="min-h-screen flex items-center justify-center bg-slate-950 p-4">
@@ -1029,6 +1239,7 @@
             </div>
           </header>
 
+          {saveErrorMessage && <div className="mx-3 mt-2 rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 text-[10px] font-bold text-rose-800" role="alert">⚠ 保存できていません：{saveErrorMessage}</div>}
           <div className="bg-transparent border-b border-black/5 px-4 py-1.5 flex items-center justify-start gap-1.5 overflow-x-auto">
             <button onClick={() => setActiveTab('today')} className={`px-3 py-1 font-bold text-xs whitespace-nowrap transition hover-scale ${activeTab === 'today' ? themeStyles.activeTabBg : 'opacity-70 hover:opacity-100 hover:bg-black/5 rounded-lg'}`}>☀️ 本日・日めくり</button>
             <button onClick={() => { setActiveTab('eventCalendar'); setEventCalendarMonth(new Date(Number(selectedEventCalendarDate.slice(0,4)), Number(selectedEventCalendarDate.slice(5,7))-1, 1)); }} className={`px-3 py-1 font-bold text-xs whitespace-nowrap transition hover-scale ${activeTab === 'eventCalendar' ? themeStyles.activeTabBg : 'opacity-70 hover:opacity-100 hover:bg-black/5 rounded-lg'}`}>🎉 イベントカレンダー</button>
@@ -1831,6 +2042,7 @@
 
                 <div className="flex gap-1 overflow-x-auto pb-1 border-b text-[11px] font-bold">
                   <button onClick={() => setSettingsTab('account')} className={`px-2.5 py-1.5 rounded-xl ${settingsTab === 'account' ? 'bg-indigo-600 text-white' : 'bg-black/5'}`}>👤 アカウント</button>
+                  <button onClick={() => setSettingsTab('backup')} className={`px-2.5 py-1.5 rounded-xl ${settingsTab === 'backup' ? 'bg-indigo-600 text-white' : 'bg-black/5'}`}>💾 バックアップ</button>
                   <button onClick={() => setSettingsTab('alert')} className={`px-2.5 py-1.5 rounded-xl ${settingsTab === 'alert' ? 'bg-indigo-600 text-white' : 'bg-black/5'}`}>🔔 給料・通知</button>
                   <button onClick={() => setSettingsTab('work')} className={`px-2.5 py-1.5 rounded-xl ${settingsTab === 'work' ? 'bg-indigo-600 text-white' : 'bg-black/5'}`}>💼 勤務テンプレ</button>
                   <button onClick={() => setSettingsTab('integrations')} className={`px-2.5 py-1.5 rounded-xl ${settingsTab === 'integrations' ? 'bg-indigo-600 text-white' : 'bg-black/5'}`}>🔗 連携</button>
@@ -1851,6 +2063,23 @@
                     </div>
                     <button type="submit" className="w-full bg-indigo-600 text-white py-2 rounded-xl text-xs font-bold">パスワード変更</button>
                   </form>
+                )}
+
+                {settingsTab === 'backup' && (
+                  <div className="space-y-3 pt-1">
+                    <div className="rounded-xl border border-indigo-200 bg-indigo-50 p-3 space-y-2">
+                      <div className="font-extrabold text-xs text-indigo-950">💾 データのバックアップ</div>
+                      <p className="text-[10px] leading-relaxed text-indigo-900">Firestoreサーバー上の最新データをJSONファイルとして端末に保存します。大きな設定を終えたときや、定期的な保管にご利用ください。バックアップはこのアカウント専用です。</p>
+                      <button type="button" onClick={createDataBackup} disabled={backupBusy || dataStatus !== 'ready'} className="w-full rounded-lg bg-indigo-600 text-white py-2.5 text-xs font-bold disabled:opacity-50">{backupBusy ? '処理中...' : '⬇ バックアップを作成'}</button>
+                    </div>
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 space-y-2">
+                      <div className="font-extrabold text-xs text-amber-950">↩ バックアップから復元</div>
+                      <p className="text-[10px] leading-relaxed text-amber-900">同じアカウントで作成したJSONバックアップを選択します。復元すると現在のデータ全体がバックアップ時点の内容に置き換わります。実行前に現在のデータもバックアップしてください。</p>
+                      <input type="file" accept=".json,application/json" onChange={restoreDataBackup} disabled={backupBusy || dataStatus !== 'ready'} className="block w-full text-[10px] file:mr-2 file:rounded-lg file:border-0 file:bg-amber-600 file:px-3 file:py-2 file:text-white file:font-bold disabled:opacity-50" />
+                    </div>
+                    {backupMessage && <div className="rounded-lg border border-slate-200 bg-slate-50 p-2 text-[10px] leading-relaxed text-slate-700 break-words">{backupMessage}</div>}
+                    <p className="text-[9px] leading-relaxed text-slate-500">※バックアップファイルはアプリのサーバーには保管されません。ダウンロード後、iPhoneの「ファイル」など安全な場所に保存してください。ファイルを紛失すると復元できません。</p>
+                  </div>
                 )}
 
                 {settingsTab === 'alert' && (
