@@ -271,6 +271,33 @@
             setSaveErrorMessage('');
             setIsLoggedIn(false);
             setDataLoadError('');
+            // アカウント切替時は前のユーザーの画面データを初期値へ戻す。
+            // 新しいユーザーのサーバーデータを受信するまでは編集・保存できない状態を維持する。
+            setLists([{ id: '1', name: 'メインリスト' }]);
+            setSelectedListId('1');
+            setTodos([]);
+            setEvents([]);
+            setShoppings([]);
+            setCustomIcons([]);
+            setTrash([]);
+            setMemos([]);
+            setWorkHours({});
+            setDefaultWorkStart('09:00');
+            setDefaultWorkEnd('18:00');
+            setPayday('25');
+            setPaydayAdjustment('prev');
+            setHolidays([]);
+            setMemberNames(['自分', '家族']);
+            setLocationCode('230000');
+            setTheme('simple');
+            setEssentialNoticeDays(7);
+            setBridgeLinked(false);
+            setBridgeSchedules([]);
+            setBirthdayLinked(false);
+            setBirthdayPeople([]);
+            setBackupMessage('');
+            setBackupBusy(false);
+            saveQueueRef.current = Promise.resolve();
 
             if (!user) {
               setCurrentUser(null);
@@ -320,6 +347,8 @@
               if (cancelled || auth.currentUser?.uid !== user.uid) return;
 
               dataUnsubscribe = onSnapshot(docRef, { includeMetadataChanges: true }, (docSnap) => {
+                // アカウント切替後に遅れて届いた前ユーザーの通知は反映しない。
+                if (auth.currentUser?.uid !== user.uid) return;
                 // キャッシュの内容ではログイン完了・保存許可にしない。
                 if (docSnap.metadata.fromCache) return;
                 if (!docSnap.exists()) {
@@ -362,6 +391,8 @@
                 setDataLoadError(error?.message || 'Firestoreの読み込みに失敗しました。');
               });
             }).catch((error) => {
+              // 別アカウントへ切り替わった後の古い処理結果で状態を上書きしない。
+              if (auth.currentUser?.uid !== user.uid) return;
               dataReadyUidRef.current = null;
               setIsLoggedIn(false);
               setDataStatus('error');
@@ -639,10 +670,14 @@
               }
               transaction.set(docRef, { ...payload, _revision: actualRevision + 1 }, { merge: true });
             });
+            // 保存中にアカウントが切り替わっていたら、新アカウント側のrevisionや表示を変更しない。
+            if (window.firebaseApp.auth.currentUser?.uid !== saveUid || dataReadyUidRef.current !== saveUid) return false;
             dataRevisionRef.current = expectedRevision + 1;
             setSaveErrorMessage('');
             return true;
           } catch (error) {
+            // 古いアカウントの保存結果を、切替後の画面にエラー表示しない。
+            if (window.firebaseApp.auth.currentUser?.uid !== saveUid || dataReadyUidRef.current !== saveUid) return false;
             console.error('Firestoreへの保存に失敗しました。', error);
             if (error?.code === 'stale-data' || String(error?.message || '').includes('別の端末')) saveConflictRef.current = true;
             setSaveErrorMessage(error?.message || '保存に失敗しました。通信状態を確認してください。');
@@ -660,17 +695,19 @@
           setBackupMessage('データの読み込みが完了してからバックアップしてください。');
           return;
         }
+        const backupUid = currentUser.uid;
         setBackupBusy(true);
         setBackupMessage('サーバー上の最新データを確認しています...');
         try {
-          const { db, doc, getDocFromServer } = window.firebaseApp;
-          const snapshot = await getDocFromServer(doc(db, 'users', currentUser.uid));
+          const { db, doc, getDocFromServer, auth } = window.firebaseApp;
+          const snapshot = await getDocFromServer(doc(db, 'users', backupUid));
+          if (auth.currentUser?.uid !== backupUid || dataReadyUidRef.current !== backupUid) throw new Error('処理中にアカウントが切り替わりました。もう一度お試しください。');
           if (!snapshot.exists()) throw new Error('サーバー上に保存データが見つかりません。');
           const backup = {
             format: 'todo-calendar-backup',
             version: 1,
             projectId: 'g-account-6f48b',
-            uid: currentUser.uid,
+            uid: backupUid,
             exportedAt: new Date().toISOString(),
             data: snapshot.data()
           };
@@ -698,6 +735,8 @@
         setBackupBusy(true);
         setBackupMessage('バックアップファイルを確認しています...');
         try {
+          // 巨大なファイルや不正な形式の読み込みで画面が不安定になることを防ぐ。
+          if (file.size > 10 * 1024 * 1024) throw new Error('バックアップファイルが大きすぎます（上限10MB）。');
           const backup = JSON.parse(await file.text());
           if (backup?.format !== 'todo-calendar-backup' || backup?.version !== 1 || backup?.projectId !== 'g-account-6f48b') {
             throw new Error('このアプリの有効なバックアップファイルではありません。');
@@ -706,8 +745,17 @@
             throw new Error('バックアップを作成したアカウントと現在のログインアカウントが一致しません。');
           }
           const d = backup.data;
-          if (!d || !Array.isArray(d.lists) || !Array.isArray(d.todos) || !Array.isArray(d.events) || !Array.isArray(d.shoppings) || !Array.isArray(d.memos) || !d.workHours || typeof d.workHours !== 'object') {
+          if (!d || !Array.isArray(d.lists) || !Array.isArray(d.todos) || !Array.isArray(d.events) || !Array.isArray(d.shoppings) || !Array.isArray(d.memos) || !d.workHours || typeof d.workHours !== 'object' || Array.isArray(d.workHours)) {
             throw new Error('バックアップのデータ形式が不完全です。復元は行いませんでした。');
+          }
+          // 省略可能な項目も、存在する場合は期待する型か確認する。
+          for (const key of ['customIcons', 'trash', 'holidays', 'memberNames']) {
+            if (d[key] !== undefined && !Array.isArray(d[key])) {
+              throw new Error('バックアップ内の「' + key + '」の形式が正しくありません。復元は行いませんでした。');
+            }
+          }
+          if (d.selectedListId !== undefined && typeof d.selectedListId !== 'string') {
+            throw new Error('バックアップ内のリスト選択情報が正しくありません。');
           }
           const exportedAt = backup.exportedAt ? new Date(backup.exportedAt).toLocaleString('ja-JP') : '日時不明';
           if (!window.confirm(`バックアップ日時：${exportedAt}\n\n現在のデータをこのバックアップの内容に置き換えます。\n復元後に元へ戻すには、現在のデータのバックアップが必要です。\n\n続けますか？`)) {
@@ -715,18 +763,26 @@
             return;
           }
           const restoreUid = currentUser.uid;
-          const { db, doc, runTransaction } = window.firebaseApp;
+          const { db, doc, runTransaction, auth } = window.firebaseApp;
+          if (auth.currentUser?.uid !== restoreUid || dataReadyUidRef.current !== restoreUid || dataStatus !== 'ready') {
+            throw new Error('処理中にアカウントが切り替わりました。復元は行いませんでした。');
+          }
           const docRef = doc(db, 'users', restoreUid);
           const expectedRevision = dataRevisionRef.current;
           await runTransaction(db, async (transaction) => {
+            if (auth.currentUser?.uid !== restoreUid || dataReadyUidRef.current !== restoreUid) throw new Error('アカウントが切り替わったため復元を中止しました。');
             const latest = await transaction.get(docRef);
             if (!latest.exists()) throw new Error('現在の保存データが見つかりません。');
             const actualRevision = Number.isInteger(latest.data()._revision) && latest.data()._revision >= 0 ? latest.data()._revision : 0;
             if (actualRevision !== expectedRevision) throw new Error('別の端末でデータが更新されています。画面を再読み込みしてから復元してください。');
             transaction.set(docRef, { ...d, _revision: actualRevision + 1 });
           });
-          dataRevisionRef.current = expectedRevision + 1;
-          setBackupMessage('復元が完了しました。最新データが画面に反映されるまで少しお待ちください。');
+          if (auth.currentUser?.uid === restoreUid && dataReadyUidRef.current === restoreUid) {
+            dataRevisionRef.current = expectedRevision + 1;
+            setBackupMessage('復元が完了しました。最新データが画面に反映されるまで少しお待ちください。');
+          } else {
+            setBackupMessage('アカウントが切り替わったため、画面への反映を中止しました。対象アカウントのデータを再確認してください。');
+          }
         } catch (error) {
           setBackupMessage(`復元できませんでした：${error?.message || 'ファイルや通信状態を確認してください。'}`);
         } finally {
